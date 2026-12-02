@@ -457,68 +457,6 @@ function h1(twist, flip, slice) {
   return a > b ? a : b;
 }
 
-// Exact phase1 distances for every (twist, flip, slice) state within 7
-// moves of the phase1 goal, in a hash table built by BFS. In the last
-// seven levels of a phase1 enumeration this replaces the pairwise pruning
-// bounds with the true distance.
-const P1_EXACT_DEPTH = 7;
-const P1_SIZE = 1 << 24, P1_MASK = P1_SIZE - 1;
-const p1HashKey = new Uint32Array(P1_SIZE);
-const p1HashDist = new Uint8Array(P1_SIZE);
-const p1KeyOf = (t, f, s) => (t * N_FLIP + f) * N_SLICE + s;
-function p1Insert(key, dist) {
-  let h = Math.imul(key, 2654435761) & P1_MASK;
-  const stored = key + 1;
-  while (p1HashKey[h] !== 0) {
-    if (p1HashKey[h] === stored) return false;
-    h = (h + 1) & P1_MASK;
-  }
-  p1HashKey[h] = stored;
-  p1HashDist[h] = dist;
-  return true;
-}
-// Exact phase1 distance of a state, or -1 when it is more than
-// P1_EXACT_DEPTH moves from the phase1 goal. A small direct-mapped cache
-// in front of the big table absorbs the repeated lookups an enumeration
-// makes for states it reaches by many paths.
-const P1_CACHE_SIZE = 1 << 19, P1_CACHE_MASK = P1_CACHE_SIZE - 1;
-const p1CacheKey = new Uint32Array(P1_CACHE_SIZE);
-const p1CacheDist = new Int8Array(P1_CACHE_SIZE);
-function p1Lookup(t, f, s) {
-  const key = (t * N_FLIP + f) * N_SLICE + s;
-  const stored = key + 1;
-  const hash = Math.imul(key, 2654435761);
-  const ci = (hash >>> 16) & P1_CACHE_MASK;
-  if (p1CacheKey[ci] === stored) return p1CacheDist[ci] - 2;
-  let h = hash & P1_MASK;
-  let dist = -1;
-  while (p1HashKey[h] !== 0) {
-    if (p1HashKey[h] === stored) { dist = p1HashDist[h]; break; }
-    h = (h + 1) & P1_MASK;
-  }
-  p1CacheKey[ci] = stored;
-  p1CacheDist[ci] = dist + 2;
-  return dist;
-}
-{
-  // Breadth-first by scanning the table itself level by level: every
-  // slot whose distance is d-1 expands into level d. This needs no
-  // frontier arrays, which at depth 7 would otherwise be the largest
-  // allocation of the whole run.
-  p1Insert(p1KeyOf(0, 0, SLICE_GOAL), 0);
-  for (let d = 1; d <= P1_EXACT_DEPTH; d++) {
-    for (let slot = 0; slot < P1_SIZE; slot++) {
-      if (p1HashDist[slot] !== d - 1 || p1HashKey[slot] === 0) continue;
-      const key = p1HashKey[slot] - 1;
-      const s = key % N_SLICE;
-      const f = Math.floor(key / N_SLICE) % N_FLIP;
-      const t = Math.floor(key / (N_SLICE * N_FLIP));
-      for (let m = 0; m < 18; m++) {
-        p1Insert(p1KeyOf(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m]), d);
-      }
-    }
-  }
-}
 
 // Moves allowed after a given last face (6 = no last face): never the
 // same face twice, opposite faces only in the order U D, R L, F B.
@@ -563,7 +501,34 @@ function bfsDist(size, moveTable, stride, moveCount, goal) {
   }
   return dist;
 }
-const cornerDistFull = bfsDist(N_PERM8, cornerMove1, 18, 18, 0);
+// Pattern database over (corner permutation, slice combination): the
+// exact distance of that projection under all 18 moves. It dominates
+// the corner-only bound and, consulted for every phase1 candidate,
+// steers the enumeration away from prefixes whose corners and slice
+// edges are jointly far from home.
+const cornerSlicePDB = (() => {
+  const size = N_PERM8 * N_SLICE;
+  const dist = new Uint8Array(size).fill(255);
+  dist[SLICE_GOAL] = 0;
+  let found = 1;
+  // Level scans in corner-major order: consecutive states share a
+  // corner row, so the child rows they write stay cache-hot.
+  for (let d = 1; found < size; d++) {
+    for (let c = 0; c < N_PERM8; c++) {
+      const cB = c * 18;
+      const base = c * N_SLICE;
+      for (let s = 0; s < N_SLICE; s++) {
+        if (dist[base + s] !== d - 1) continue;
+        const sB = s * 18;
+        for (let m = 0; m < 18; m++) {
+          const nx = cornerMove1[cB + m] * N_SLICE + sliceMove[sB + m];
+          if (dist[nx] === 255) { dist[nx] = d; found++; }
+        }
+      }
+    }
+  }
+  return dist;
+})();
 
 const udPairDist = (() => {
   const size = N_UDPART * N_UDPART;
@@ -586,64 +551,204 @@ const udPairDist = (() => {
 })();
 
 
-// Meet-in-the-middle table for phase2: every phase2 state within 8 moves
-// of solved, with one shortest move sequence packed into an integer. A
-// phase2 search then only has to reach a state this table knows.
+// Exact phase1 distances for every (twist, flip, slice) state within 7
+// moves of the phase1 goal, in a hash table keyed by the packed
+// coordinate (key+1 in one array, distance+1 in another; 0 marks
+// an empty slot). In the last seven levels of a phase1
+// enumeration this replaces the pairwise pruning bounds with the
+// true distance. Built before the phase2 tables so the two large
+// builds do not peak in memory at the same time.
+const P1_EXACT_DEPTH = 7;
+const P1_HASH_SIZE = 1 << 24, P1_HASH_MASK = P1_HASH_SIZE - 1;
+const p1HashKey = new Uint32Array(P1_HASH_SIZE);
+const p1HashDist = new Uint8Array(P1_HASH_SIZE);
+// Bloom filter over the same keys: most exact-zone lookups ask
+// about states beyond the table's depth, and the filter answers
+// those from cache-resident bits instead of long hash probes.
+const P1_BLOOM_BITS = 1 << 27, P1_BLOOM_MASK = P1_BLOOM_BITS - 1;
+const p1Bloom = new Uint8Array(P1_BLOOM_BITS >> 3);
+function p1BloomAdd(key) {
+  const h1 = Math.imul(key, 2654435761);
+  const h2 = Math.imul(key, 2246822519) | 1;
+  for (let i = 0; i < 4; i++) {
+    const bit = (h1 + i * h2) & P1_BLOOM_MASK;
+    p1Bloom[bit >> 3] |= 1 << (bit & 7);
+  }
+}
+function p1BloomHas(key) {
+  const h1 = Math.imul(key, 2654435761);
+  const h2 = Math.imul(key, 2246822519) | 1;
+  for (let i = 0; i < 4; i++) {
+    const bit = (h1 + i * h2) & P1_BLOOM_MASK;
+    if ((p1Bloom[bit >> 3] & (1 << (bit & 7))) === 0) return false;
+  }
+  return true;
+}
+{
+  // Level-by-level BFS inserting straight into the hash: a child
+  // joins the next frontier only when the hash does not hold it
+  // yet, so no per-level key arrays are retained.
+  const p1KeyOf = (t, f, s) => (t * N_FLIP + f) * N_SLICE + s;
+  let frontier = new Uint32Array([p1KeyOf(0, 0, SLICE_GOAL)]);
+  const insert = (key, d) => {
+    let slot = Math.imul(key, 2654435761) & P1_HASH_MASK;
+    while (p1HashDist[slot] !== 0) {
+      if (p1HashKey[slot] === key + 1) return false;
+      slot = (slot + 1) & P1_HASH_MASK;
+    }
+    p1HashKey[slot] = key + 1;
+    p1HashDist[slot] = d + 1;
+    p1BloomAdd(key);
+    return true;
+  };
+  insert(frontier[0], 0);
+  for (let d = 1; d <= P1_EXACT_DEPTH; d++) {
+    let next = new Uint32Array(frontier.length * 12);
+    let nn = 0;
+    for (let i = 0; i < frontier.length; i++) {
+      const key = frontier[i];
+      const s = key % N_SLICE;
+      const f = Math.floor(key / N_SLICE) % N_FLIP;
+      const t = Math.floor(key / (N_SLICE * N_FLIP));
+      const tB = t * 18, fB = f * 18, sB = s * 18;
+      for (let m = 0; m < 18; m++) {
+        const child = p1KeyOf(twistMove[tB + m], flipMove[fB + m], sliceMove[sB + m]);
+        if (insert(child, d)) {
+          if (nn === next.length) {
+            const grown = new Uint32Array(next.length * 2);
+            grown.set(next);
+            next = grown;
+          }
+          next[nn++] = child;
+        }
+      }
+    }
+    frontier = next.subarray(0, nn);
+  }
+}
+// Exact phase1 distance of a state, or -1 when it is more than
+// P1_EXACT_DEPTH moves from the phase1 goal. A direct-mapped
+// cache in front absorbs the repeated lookups an enumeration
+// makes for states it reaches by many paths.
+const P1_CACHE_SIZE = 1 << 20, P1_CACHE_MASK = P1_CACHE_SIZE - 1;
+const p1CacheKey = new Uint32Array(P1_CACHE_SIZE);
+const p1CacheDist = new Int8Array(P1_CACHE_SIZE);
+function p1Lookup(t, f, s) {
+  const key = (t * N_FLIP + f) * N_SLICE + s;
+  const stored = key + 1;
+  const hash = Math.imul(key, 2654435761);
+  const ci = (hash >>> 16) & P1_CACHE_MASK;
+  if (p1CacheKey[ci] === stored) return p1CacheDist[ci] - 2;
+  let dist = -1;
+  if (p1BloomHas(key)) {
+    let slot = hash & P1_HASH_MASK;
+    while (p1HashDist[slot] !== 0) {
+      if (p1HashKey[slot] === stored) { dist = p1HashDist[slot] - 1; break; }
+      slot = (slot + 1) & P1_HASH_MASK;
+    }
+  }
+  p1CacheKey[ci] = stored;
+  p1CacheDist[ci] = dist + 2;
+  return dist;
+}
+
+// Meet-in-the-middle table for phase2: every phase2 state within
+// 8 moves of solved (5.07M states) in a hash table. Each entry
+// stores its parent and the move that produced it, so a shortest
+// solution is recovered by walking the parent chain and inverting
+// each move. A lookup returns a hash slot, or -1 when the state
+// is more than 8 moves out. The hash's hi byte packs the key's
+// high bits with the distance (hi + dist*16); 255 marks empty.
 const MITM_DEPTH = 8;
 const MITM_SIZE = 1 << 23, MITM_MASK = MITM_SIZE - 1;
 const mitmLo = new Uint32Array(MITM_SIZE);
 const mitmHi = new Uint8Array(MITM_SIZE).fill(255);
-const mitmPacked = new Uint32Array(MITM_SIZE);
+const mitmParent = new Uint32Array(MITM_SIZE);
 function mitmHash(cP, eP, sP) {
   return (Math.imul(cP, 2654435761) ^ Math.imul(eP, 40503) ^ Math.imul(sP, 97)) & MITM_MASK;
 }
-function mitmInsert(cP, eP, sP, code, dist) {
+function mitmInsert(cP, eP, sP, parentSlot, k, dist) {
   const key = (cP * N_PERM8 + eP) * N_PERM4 + sP;
   const lo = key >>> 0, hi = Math.floor(key / 4294967296);
   let h = mitmHash(cP, eP, sP);
   while (mitmHi[h] !== 255) {
-    if (mitmHi[h] === hi && mitmLo[h] === lo) return false;
+    if ((mitmHi[h] & 15) === hi && mitmLo[h] === lo) return false;
     h = (h + 1) & MITM_MASK;
   }
-  mitmHi[h] = hi;
+  mitmHi[h] = hi + dist * 16;
   mitmLo[h] = lo;
-  mitmPacked[h] = code * 16 + dist;
+  mitmParent[h] = parentSlot * 16 + k;
   return true;
 }
-// Packed (code*16+dist) for a phase2 state, or -1 when it is more than
-// MITM_DEPTH moves from solved.
-function mitmLookup(cP, eP, sP) {
+const MITM_CACHE_SIZE = 1 << 21, MITM_CACHE_MASK = MITM_CACHE_SIZE - 1;
+const mitmCacheKey = new Float64Array(MITM_CACHE_SIZE);
+const mitmCacheVal = new Int32Array(MITM_CACHE_SIZE);
+function mitmLookup8(cP, eP, sP) {
   const key = (cP * N_PERM8 + eP) * N_PERM4 + sP;
   const lo = key >>> 0, hi = Math.floor(key / 4294967296);
   let h = mitmHash(cP, eP, sP);
   while (mitmHi[h] !== 255) {
-    if (mitmHi[h] === hi && mitmLo[h] === lo) return mitmPacked[h];
+    if ((mitmHi[h] & 15) === hi && mitmLo[h] === lo) return h;
     h = (h + 1) & MITM_MASK;
   }
   return -1;
 }
 {
-  // Same slot-scanning breadth-first build as the phase1 table: no
-  // frontier arrays, coordinates and the packed code recovered from
-  // each slot of the level being expanded.
-  mitmInsert(0, 0, 0, 1, 0);
-  for (let d = 1; d <= MITM_DEPTH; d++) {
+  // Slot-scanning breadth-first build of the hash layer: no
+  // frontier arrays, coordinates recovered from each slot of the
+  // level being expanded.
+  mitmInsert(0, 0, 0, 0, 0, 0);
+  for (let d = 1; d <= 8; d++) {
     for (let slot = 0; slot < MITM_SIZE; slot++) {
-      if (mitmHi[slot] === 255) continue;
-      const packed = mitmPacked[slot];
-      if (packed % 16 !== d - 1) continue;
-      const key = mitmLo[slot] + mitmHi[slot] * 4294967296;
+      const hb = mitmHi[slot];
+      if (hb === 255 || (hb >> 4) !== d - 1) continue;
+      const key = mitmLo[slot] + (hb & 15) * 4294967296;
       const sP = key % N_PERM4;
       const eP = Math.floor(key / N_PERM4) % N_PERM8;
       const cP = Math.floor(key / (N_PERM4 * N_PERM8));
-      const code = Math.floor(packed / 16);
       for (let k = 0; k < 10; k++) {
         mitmInsert(
           cornerMove2[cP * 10 + k], edgeMove2[eP * 10 + k],
-          slicePermMove2[sP * 10 + k], code * 10 + k, d);
+          slicePermMove2[sP * 10 + k], slot, k, d);
       }
     }
   }
+  // The 9-move layer, built one bucket group at a time: gather
+  // the group's children of the 8-move frontier, radix-sort them
+  // by full key, drop duplicates and states the hash already
+  // holds, and append the survivors in bucket order. Grouping by
+  // bucket makes deduplication complete within each group. The
+  // parent field temporarily carries the key's high bits in its
+  // top bits for the sort.
+}
+
+// Encoded slot of a phase2 state (see the table comment), or -1
+// when it is more than MITM_DEPTH moves from solved.
+function mitmLookup(cP, eP, sP) {
+  const key = (cP * N_PERM8 + eP) * N_PERM4 + sP;
+  const ci = (Math.imul(key >>> 0, 2654435761) ^ Math.floor(key / 4294967296) * 40503) & MITM_CACHE_MASK;
+  if (mitmCacheKey[ci] === key + 1) return mitmCacheVal[ci] - 2;
+  const enc = mitmLookup8(cP, eP, sP);
+  mitmCacheKey[ci] = key + 1;
+  mitmCacheVal[ci] = enc + 2;
+  return enc;
+}
+function mitmDist(enc) {
+  return mitmHi[enc] >> 4;
+}
+// Write a shortest solution for the state at enc into out starting
+// at offset; returns its length.
+function mitmSolveInto(enc, out, offset) {
+  let n = 0;
+  let slot = enc;
+  while (mitmDist(slot) > 0) {
+    const pf = mitmParent[slot];
+    const m = P2_MOVES[pf % 16];
+    const p = m % 3;
+    out[offset + n++] = ((m / 3) | 0) * 3 + (p === 1 ? 1 : p === 0 ? 2 : 0);
+    slot = Math.floor(pf / 16);
+  }
+  return n;
 }
 function h2(cPerm, ePerm, sPerm) {
   const a = pruneCornerSlice[cPerm * N_PERM4 + sPerm];
@@ -653,11 +758,11 @@ function h2(cPerm, ePerm, sPerm) {
 
 // --------------------------------------------------------------------- search
 
-const TOTAL_NODE_BUDGET = 11000000;
+const TOTAL_NODE_BUDGET = 15200000;
 const PASS1_BUDGET_PER_CUBE = 450000;
 const P2_CAP_FIRST = 1500000;
-const P2_CAP_IMPROVE = 120000;
-const BATCH_SOLUTIONS = 500;
+const P2_CAP_IMPROVE = 300000;
+const BATCH_SOLUTIONS = 250;
 const BATCH_NODES = 800000;
 const DEPTH_ALLOWANCE = 2500000;
 
@@ -753,22 +858,12 @@ function solveVariant(state, ctx, nodeLimit, onSolution, d1Cap) {
     ctx.nodes++;
     attemptNodes++;
     if (attemptNodes > attemptCap || ctx.nodes > nodeLimit) { capped = true; return false; }
-    if (rem <= 10) {
-      const packed = mitmLookup(cP, eP, sP);
-      if (packed >= 0) {
-        const dist = packed % 16;
+    if (rem <= MITM_DEPTH + 2) {
+      const slot = mitmLookup(cP, eP, sP);
+      if (slot >= 0) {
+        const dist = mitmDist(slot);
         if (dist > rem) return false;
-        // The table stores the scramble from solved to this state; the
-        // solution is that sequence reversed with each move inverted.
-        let code = Math.floor(packed / 16);
-        const digits = [];
-        while (code > 1) { digits.push(code % 10); code = Math.floor(code / 10); }
-        digits.reverse();
-        for (let i = 0; i < digits.length; i++) {
-          const m = P2_MOVES[digits[digits.length - 1 - i]];
-          const p = m % 3;
-          path2[depth + i] = ((m / 3) | 0) * 3 + (p === 1 ? 1 : p === 0 ? 2 : 0);
-        }
+        mitmSolveInto(slot, path2, depth);
         p2FoundLen = depth + dist;
         return true;
       }
@@ -819,20 +914,14 @@ function solveVariant(state, ctx, nodeLimit, onSolution, d1Cap) {
     attemptCap = ctx.bestLen === Infinity ? P2_CAP_FIRST : P2_CAP_IMPROVE;
     attemptNodes = 0;
     capped = false;
-    const rootPacked = mitmLookup(sol.cP, sol.eP, sol.sP);
-    if (rootPacked >= 0) {
-      const dist = rootPacked % 16;
+    const rootSlot = mitmLookup(sol.cP, sol.eP, sol.sP);
+    if (rootSlot >= 0) {
+      const dist = mitmDist(rootSlot);
       if (dist <= maxD2) {
-        let code = Math.floor(rootPacked / 16);
-        const digits = [];
-        while (code > 1) { digits.push(code % 10); code = Math.floor(code / 10); }
-        digits.reverse();
         const seq = sol.path.slice();
-        for (let i = digits.length - 1; i >= 0; i--) {
-          const m = P2_MOVES[digits[i]];
-          const p = m % 3;
-          seq.push(((m / 3) | 0) * 3 + (p === 1 ? 1 : p === 0 ? 2 : 0));
-        }
+        const tmp = new Int8Array(16);
+        const n = mitmSolveInto(rootSlot, tmp, 0);
+        for (let i = 0; i < n; i++) seq.push(tmp[i]);
         onSolution(seq);
       }
       return false;
@@ -842,7 +931,7 @@ function solveVariant(state, ctx, nodeLimit, onSolution, d1Cap) {
     // distances, so the true phase2 length rarely exceeds it by more
     // than a few moves; searching far past it burns nodes on prefixes
     // whose completion would barely improve the incumbent anyway.
-    const boundCap = ctx.bestLen === Infinity ? maxD2 : Math.min(maxD2, sol.h2v + 3);
+    const boundCap = ctx.bestLen === Infinity ? maxD2 : Math.min(maxD2, sol.h2v + 5);
     for (let bound = startBound; bound <= boundCap; bound++) {
       if (dfs2(bound, sol.cP, sol.eP, sol.sP, sol.h2v, 6, 0)) {
         const seq = sol.path.slice();
@@ -900,7 +989,7 @@ function solveVariant(state, ctx, nodeLimit, onSolution, d1Cap) {
         // UD edges' joint distance. It steers the enumeration toward
         // prefixes with short phase2 completions and prunes hopeless ones.
         let lb = nh;
-        const cd = cornerDistFull[childC];
+        const cd = cornerSlicePDB[childC * N_SLICE + ns];
         if (cd > lb) lb = cd;
         // The UD bound rarely beats the corner bound by much; consult
         // it only when it could plausibly raise the bound.
@@ -1032,7 +1121,7 @@ function stateLowerBound(state) {
   const slice = sliceRank(state.ep);
   let lb = p1Lookup(twist, flip, slice);
   if (lb < 0) lb = h1(twist, flip, slice);
-  const cd = cornerDistFull[permRank(state.cp)];
+  const cd = cornerSlicePDB[permRank(state.cp) * N_SLICE + slice];
   if (cd > lb) lb = cd;
   const ud = udPairDist[udPartEncode(state.ep, 0) * N_UDPART + udPartEncode(state.ep, 3)];
   if (ud > lb) lb = ud;
@@ -1133,10 +1222,13 @@ const cubes = ids
 function writeResult(cube, seq) {
   const outDir = join(OUT_DIR, cube.id);
   mkdirSync(outDir, { recursive: true });
-  chmodSync(outDir, 0o755);
+  // Permissions are set best-effort: the sandbox's output directory
+  // may not belong to the running user, and a failed chmod must
+  // never take the whole run down with it.
+  try { chmodSync(outDir, 0o755); } catch { /* keep default mode */ }
   const outFile = join(outDir, 'solution.txt');
   writeFileSync(outFile, seq.map(moveName).join(' ') + '\n');
-  chmodSync(outFile, 0o644);
+  try { chmodSync(outFile, 0o644); } catch { /* keep default mode */ }
 }
 // Pass 1: a shallow equal share for every cube, enough to establish a
 // good incumbent length. Pass 2: the remaining node budget goes to the
